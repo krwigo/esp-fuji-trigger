@@ -38,15 +38,16 @@ static const char *TAG = "fuji-trigger";
 
 #define NVS_NAMESPACE "fuji"
 #define NVS_KEY_CAMERA "camera"
+#define NVS_KEY_HANDLES "handles"
+#define HANDLE_CACHE_MAGIC 0x46554831U
 
 #define DEBUG_NO_SLEEP 1
 
 #define PAIRING_TIMEOUT_MS (60000)
 #define REFRESH_SCAN_TIMEOUT_MS (5000)
 #define CONNECT_TIMEOUT_MS (15000)
-#define CONNECT_SETTLE_MS (300)
+#define CONNECT_SETTLE_MS (50)
 #define SHUTTER_PRESS_MS (120)
-#define TRIGGER_RETRY_DELAY_MS (500)
 #define DELAY_SELECT_HOLD_US (1500ULL * 1000ULL)
 #define LONG_HOLD_CLEAR_US (30ULL * 1000ULL * 1000ULL)
 #define DELAY_TRIGGER_US (5ULL * 1000ULL * 1000ULL)
@@ -62,21 +63,19 @@ static const char *TAG = "fuji-trigger";
 #define EVT_GATT_FAIL BIT6
 #define EVT_DISCONNECTED BIT7
 
-#define FUJI_CONN_ITVL_MIN BLE_GAP_INITIAL_CONN_ITVL_MIN
-#define FUJI_CONN_ITVL_MAX BLE_GAP_INITIAL_CONN_ITVL_MAX
-#define FUJI_CONN_LATENCY 1
+#define FUJI_CONN_ITVL_MIN 6
+#define FUJI_CONN_ITVL_MAX 6
+#define FUJI_CONN_LATENCY 0
 #define FUJI_CONN_TIMEOUT (2 * BLE_GAP_INITIAL_SUPERVISION_TIMEOUT)
 
 typedef enum {
     ACTION_NONE = 0,
-    ACTION_DELAY_FIRE = 1,
 } rtc_action_t;
 
 typedef enum {
     BOOT_REASON_COLD = 0,
     BOOT_REASON_GPIO = 1,
-    BOOT_REASON_DELAY_TIMER = 2,
-    BOOT_REASON_OTHER = 3,
+    BOOT_REASON_OTHER = 2,
 } boot_reason_t;
 
 typedef enum {
@@ -94,6 +93,29 @@ typedef struct {
     uint8_t addr[6];
     char name[32];
 } saved_pair_t;
+
+typedef struct {
+    uint32_t magic;
+    uint8_t valid;
+    uint8_t addr_type;
+    uint8_t reserved[2];
+    uint8_t token[4];
+    uint8_t addr[6];
+    uint16_t pair_handle;
+    uint8_t pair_properties;
+    uint8_t pair_reserved;
+    uint16_t iden_handle;
+    uint8_t iden_properties;
+    uint8_t iden_reserved;
+    uint16_t ind1_handle;
+    uint16_t ind2_handle;
+    uint16_t not1_handle;
+    uint16_t geotag_update_handle;
+    uint16_t ind3_handle;
+    uint16_t shutter_handle;
+    uint8_t shutter_properties;
+    uint8_t shutter_reserved;
+} fuji_handle_cache_t;
 
 typedef struct {
     bool found;
@@ -120,11 +142,6 @@ typedef struct {
     size_t count;
 } chr_list_t;
 
-typedef struct {
-    bool found;
-    uint16_t handle;
-} dsc_result_t;
-
 RTC_DATA_ATTR static uint32_t s_rtc_magic;
 RTC_DATA_ATTR static uint32_t s_rtc_action;
 
@@ -137,9 +154,9 @@ static uint8_t s_shutter_properties;
 static scan_result_t s_scan_result;
 static svc_result_t s_svc_result;
 static chr_list_t s_chr_list;
-static dsc_result_t s_dsc_result;
 
 static char s_controller_name[32];
+static fuji_handle_cache_t s_handle_cache;
 
 static const ble_uuid128_t UUID_FUJI_CR_SVC = BLE_UUID128_INIT(
     0xb8, 0x2c, 0xcf, 0x4e, 0x2c, 0x91, 0xe2, 0x97,
@@ -320,8 +337,6 @@ static const char *boot_reason_name(boot_reason_t reason) {
             return "cold";
         case BOOT_REASON_GPIO:
             return "gpio";
-        case BOOT_REASON_DELAY_TIMER:
-            return "delay-timer";
         case BOOT_REASON_OTHER:
         default:
             return "other";
@@ -396,12 +411,16 @@ static bool switch_active(void) {
     return gpio_get_level(SWITCH_UP_GPIO) == 0;
 }
 
+static uint32_t elapsed_ms_since(int64_t start_us) {
+    int64_t delta_us = esp_timer_get_time() - start_us;
+    if (delta_us < 0) {
+        delta_us = 0;
+    }
+    return (uint32_t)(delta_us / 1000ULL);
+}
+
 static boot_reason_t detect_boot_reason(void) {
     esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
-
-    if (cause == ESP_SLEEP_WAKEUP_TIMER && s_rtc_action == ACTION_DELAY_FIRE) {
-        return BOOT_REASON_DELAY_TIMER;
-    }
 
     if (cause == ESP_SLEEP_WAKEUP_GPIO) {
         uint64_t status = esp_sleep_get_gpio_wakeup_status();
@@ -470,6 +489,70 @@ static void save_saved_pair(const saved_pair_t *pair) {
     nvs_close(nvs);
 }
 
+static bool handle_cache_matches_pair(const saved_pair_t *pair, const fuji_handle_cache_t *cache) {
+    return cache->magic == HANDLE_CACHE_MAGIC &&
+           cache->valid == 1 &&
+           pair->valid == 1 &&
+           cache->addr_type == pair->addr_type &&
+           memcmp(cache->addr, pair->addr, sizeof(cache->addr)) == 0 &&
+           memcmp(cache->token, pair->token, sizeof(cache->token)) == 0;
+}
+
+static void clear_handle_cache_nvs(void) {
+    nvs_handle_t nvs;
+
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs) == ESP_OK) {
+        nvs_erase_key(nvs, NVS_KEY_HANDLES);
+        nvs_commit(nvs);
+        nvs_close(nvs);
+    }
+}
+
+static void clear_handle_cache(void) {
+    memset(&s_handle_cache, 0, sizeof(s_handle_cache));
+    clear_handle_cache_nvs();
+}
+
+static void load_handle_cache(const saved_pair_t *pair) {
+    nvs_handle_t nvs;
+    size_t size = sizeof(s_handle_cache);
+    esp_err_t err;
+
+    memset(&s_handle_cache, 0, sizeof(s_handle_cache));
+    if (!pair->valid) {
+        return;
+    }
+
+    err = nvs_open(NVS_NAMESPACE, NVS_READONLY, &nvs);
+    if (err != ESP_OK) {
+        return;
+    }
+
+    err = nvs_get_blob(nvs, NVS_KEY_HANDLES, &s_handle_cache, &size);
+    nvs_close(nvs);
+
+    if (err != ESP_OK || size != sizeof(s_handle_cache) ||
+        !handle_cache_matches_pair(pair, &s_handle_cache)) {
+        memset(&s_handle_cache, 0, sizeof(s_handle_cache));
+        return;
+    }
+
+    ESP_LOGI(TAG, "Loaded cached Fuji handles for %s", pair->name);
+}
+
+static void save_handle_cache(const saved_pair_t *pair) {
+    nvs_handle_t nvs;
+
+    if (!handle_cache_matches_pair(pair, &s_handle_cache)) {
+        return;
+    }
+
+    ESP_ERROR_CHECK(nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs));
+    ESP_ERROR_CHECK(nvs_set_blob(nvs, NVS_KEY_HANDLES, &s_handle_cache, sizeof(s_handle_cache)));
+    ESP_ERROR_CHECK(nvs_commit(nvs));
+    nvs_close(nvs);
+}
+
 static void clear_saved_pair(saved_pair_t *pair) {
     nvs_handle_t nvs;
 
@@ -488,6 +571,7 @@ static void clear_saved_pair(saved_pair_t *pair) {
     }
 
     memset(pair, 0, sizeof(*pair));
+    clear_handle_cache();
 }
 
 static void prepare_idle_sleep(void) {
@@ -506,13 +590,6 @@ static void sleep_until_gpio(void) {
     s_rtc_action = ACTION_NONE;
     led_set(false);
     prepare_idle_sleep();
-    esp_deep_sleep_start();
-}
-
-static void sleep_for_delayed_trigger(void) {
-    s_rtc_action = ACTION_DELAY_FIRE;
-    led_set(false);
-    ESP_ERROR_CHECK(esp_sleep_enable_timer_wakeup(DELAY_TRIGGER_US));
     esp_deep_sleep_start();
 }
 
@@ -559,10 +636,6 @@ static request_t classify_paired_gpio_request(void) {
 
 static request_t resolve_request(boot_reason_t boot_reason, const saved_pair_t *pair) {
     switch (boot_reason) {
-        case BOOT_REASON_DELAY_TIMER:
-            s_rtc_action = ACTION_NONE;
-            return pair->valid ? REQUEST_TRIGGER_NOW : REQUEST_NONE;
-
         case BOOT_REASON_GPIO:
             if (!pair->valid) {
                 return REQUEST_PAIR;
@@ -578,6 +651,14 @@ static request_t resolve_request(boot_reason_t boot_reason, const saved_pair_t *
             s_rtc_action = ACTION_NONE;
             return REQUEST_NONE;
     }
+}
+
+static void wait_for_delayed_trigger(int64_t start_us) {
+    ESP_LOGI(TAG, "Delayed capture selected: waiting %u ms before capture",
+             (unsigned)(DELAY_TRIGGER_US / 1000ULL));
+    vTaskDelay(pdMS_TO_TICKS(DELAY_TRIGGER_US / 1000ULL));
+    ESP_LOGI(TAG, "Delayed capture wait complete after %u ms",
+             elapsed_ms_since(start_us));
 }
 
 static bool adv_has_uuid128(const struct ble_hs_adv_fields *fields, const ble_uuid_t *uuid) {
@@ -738,32 +819,6 @@ static int gatt_disc_chr_cb(uint16_t conn_handle,
     return 0;
 }
 
-static int gatt_disc_dsc_cb(uint16_t conn_handle,
-                            const struct ble_gatt_error *error,
-                            uint16_t chr_val_handle,
-                            const struct ble_gatt_dsc *dsc,
-                            void *arg) {
-    if (error->status == 0 && dsc != NULL) {
-        char uuid[BLE_UUID_STR_LEN];
-
-        ESP_LOGI(TAG, "Descriptor uuid=%s handle=%u chr_val=%u",
-                 uuid_str(&dsc->uuid.u, uuid), dsc->handle, chr_val_handle);
-        if (ble_uuid_cmp(&dsc->uuid.u, BLE_UUID16_DECLARE(BLE_GATT_DSC_CLT_CFG_UUID16)) == 0) {
-            s_dsc_result.found = true;
-            s_dsc_result.handle = dsc->handle;
-        }
-        return 0;
-    }
-
-    if (error->status == BLE_HS_EDONE) {
-        xEventGroupSetBits(s_events, EVT_GATT_DONE);
-    } else {
-        ESP_LOGW(TAG, "Descriptor discovery failed, status=%d", error->status);
-        xEventGroupSetBits(s_events, EVT_GATT_FAIL);
-    }
-    return 0;
-}
-
 static int gatt_write_cb(uint16_t conn_handle,
                          const struct ble_gatt_error *error,
                          struct ble_gatt_attr *attr,
@@ -821,30 +876,6 @@ static bool discover_chars(uint16_t conn_handle, uint16_t start, uint16_t end, c
     return out->count > 0;
 }
 
-static bool discover_cccd(uint16_t conn_handle, uint16_t start, uint16_t end, uint16_t *handle) {
-    memset(&s_dsc_result, 0, sizeof(s_dsc_result));
-    xEventGroupClearBits(s_events, EVT_GATT_DONE | EVT_GATT_FAIL);
-
-    if (start > end) {
-        return false;
-    }
-
-    if (ble_gattc_disc_all_dscs(conn_handle, start, end, gatt_disc_dsc_cb, NULL) != 0) {
-        return false;
-    }
-
-    if (!wait_for_gatt_result(5000)) {
-        return false;
-    }
-
-    if (!s_dsc_result.found) {
-        return false;
-    }
-
-    *handle = s_dsc_result.handle;
-    return true;
-}
-
 static bool write_flat_sync(uint16_t conn_handle, uint16_t handle, const void *data, uint16_t len) {
     xEventGroupClearBits(s_events, EVT_GATT_DONE | EVT_GATT_FAIL);
 
@@ -888,48 +919,26 @@ static const chr_info_t *find_chr(const chr_list_t *list, const ble_uuid_t *uuid
     return NULL;
 }
 
-static uint16_t chr_end_handle(const chr_list_t *list, const chr_info_t *chr, uint16_t svc_end) {
-    for (size_t i = 0; i < list->count; ++i) {
-        if (&list->items[i] == chr) {
-            if (i + 1 < list->count) {
-                return list->items[i + 1].def_handle - 1;
-            }
-            break;
-        }
-    }
-    return svc_end;
-}
+static bool subscribe_value_handle(uint16_t conn_handle, uint16_t value_handle, bool indication);
 
 static bool subscribe_chr(uint16_t conn_handle,
-                          const chr_list_t *list,
                           const chr_info_t *chr,
-                          uint16_t svc_end,
                           bool indication) {
-    uint16_t cccd_handle;
-    uint16_t fallback_cccd_handle;
-    uint16_t range_end;
+    return subscribe_value_handle(conn_handle, chr->val_handle, indication);
+}
+
+static bool subscribe_value_handle(uint16_t conn_handle, uint16_t value_handle, bool indication) {
+    uint16_t cccd_handle = value_handle + 1;
     uint8_t value[2] = {indication ? 0x02 : 0x01, 0x00};
 
-    range_end = chr_end_handle(list, chr, svc_end);
-    fallback_cccd_handle = chr->val_handle + 1;
-    if (!discover_cccd(conn_handle, chr->val_handle + 1, range_end, &cccd_handle)) {
-        ESP_LOGW(TAG, "Missing CCCD for characteristic handle=%u, trying direct handle=%u",
-                 chr->val_handle, fallback_cccd_handle);
-        if (fallback_cccd_handle > range_end) {
-            return false;
-        }
-        cccd_handle = fallback_cccd_handle;
-    }
-
     ESP_LOGI(TAG, "Subscribe value handle=%u cccd=%u mode=%s",
-             chr->val_handle, cccd_handle, indication ? "indication" : "notification");
+             value_handle, cccd_handle, indication ? "indication" : "notification");
     return write_flat_sync(conn_handle, cccd_handle, value, sizeof(value));
 }
 
 static bool subscribe_required_chr(uint16_t conn_handle,
                                    const chr_list_t *list,
                                    const ble_uuid_t *uuid,
-                                   uint16_t svc_end,
                                    bool indication) {
     const chr_info_t *chr = find_chr(list, uuid);
     char uuid_text[BLE_UUID_STR_LEN];
@@ -940,7 +949,7 @@ static bool subscribe_required_chr(uint16_t conn_handle,
         return false;
     }
 
-    if (!subscribe_chr(conn_handle, list, chr, svc_end, indication)) {
+    if (!subscribe_chr(conn_handle, chr, indication)) {
         ESP_LOGW(TAG, "Required config subscription failed uuid=%s handle=%u",
                  uuid_str(uuid, uuid_text), chr->val_handle);
         return false;
@@ -1016,6 +1025,7 @@ static bool pair_scan(uint32_t timeout_ms, scan_result_t *result) {
             xEventGroupWaitBits(
                 s_events, EVT_SCAN_DONE, pdTRUE, pdFALSE, pdMS_TO_TICKS(2000));
             led_set(false);
+            ESP_LOGI(TAG, "Pair scan matched after %u ms", elapsed_ms_since(start_us));
             *result = s_scan_result;
             return true;
         }
@@ -1031,7 +1041,57 @@ static bool pair_scan(uint32_t timeout_ms, scan_result_t *result) {
     }
 }
 
-static bool fuji_prepare_connection(const saved_pair_t *pair, bool perform_handshake) {
+static bool fuji_prepare_cached_connection(const saved_pair_t *pair) {
+    int64_t start_us = esp_timer_get_time();
+
+    if (!handle_cache_matches_pair(pair, &s_handle_cache)) {
+        return false;
+    }
+
+    if (!connect_sync(&(ble_addr_t){
+            .type = pair->addr_type,
+            .val = {pair->addr[0], pair->addr[1], pair->addr[2],
+                    pair->addr[3], pair->addr[4], pair->addr[5]},
+        })) {
+        return false;
+    }
+
+    ESP_LOGI(TAG, "Connected after %u ms", elapsed_ms_since(start_us));
+
+    vTaskDelay(pdMS_TO_TICKS(CONNECT_SETTLE_MS));
+
+    ESP_LOGI(TAG, "Preparing Fuji connection from cached handles");
+
+    if (!write_chr_sync(s_conn_handle, s_handle_cache.pair_handle, s_handle_cache.pair_properties,
+                        pair->token, sizeof(pair->token))) {
+        return false;
+    }
+    if (!write_chr_sync(s_conn_handle, s_handle_cache.iden_handle, s_handle_cache.iden_properties,
+                        s_controller_name, strlen(s_controller_name))) {
+        return false;
+    }
+
+    ESP_LOGI(TAG, "Pair/identify complete after %u ms", elapsed_ms_since(start_us));
+
+    if (!subscribe_value_handle(s_conn_handle, s_handle_cache.ind1_handle, true) ||
+        !subscribe_value_handle(s_conn_handle, s_handle_cache.ind2_handle, true) ||
+        !subscribe_value_handle(s_conn_handle, s_handle_cache.not1_handle, false) ||
+        !subscribe_value_handle(s_conn_handle, s_handle_cache.geotag_update_handle, false) ||
+        !subscribe_value_handle(s_conn_handle, s_handle_cache.ind3_handle, true)) {
+        return false;
+    }
+
+    ESP_LOGI(TAG, "Config subscriptions complete after %u ms", elapsed_ms_since(start_us));
+
+    s_shutter_handle = s_handle_cache.shutter_handle;
+    s_shutter_properties = s_handle_cache.shutter_properties;
+    ESP_LOGI(TAG, "Shutter handle=%u props=0x%02x", s_shutter_handle, s_shutter_properties);
+    ESP_LOGI(TAG, "Shutter ready after %u ms", elapsed_ms_since(start_us));
+    return true;
+}
+
+static bool fuji_prepare_connection(const saved_pair_t *pair) {
+    int64_t start_us = esp_timer_get_time();
     svc_result_t pair_svc;
     svc_result_t conf_svc;
     svc_result_t shutter_svc;
@@ -1040,6 +1100,11 @@ static bool fuji_prepare_connection(const saved_pair_t *pair, bool perform_hands
     chr_list_t shutter_chrs;
     const chr_info_t *pair_chr;
     const chr_info_t *iden_chr;
+    const chr_info_t *ind1_chr;
+    const chr_info_t *ind2_chr;
+    const chr_info_t *not1_chr;
+    const chr_info_t *geotag_update_chr;
+    const chr_info_t *ind3_chr;
     const chr_info_t *shutter_chr;
 
     if (!connect_sync(&(ble_addr_t){
@@ -1050,36 +1115,39 @@ static bool fuji_prepare_connection(const saved_pair_t *pair, bool perform_hands
         return false;
     }
 
+    ESP_LOGI(TAG, "Connected after %u ms", elapsed_ms_since(start_us));
+
     vTaskDelay(pdMS_TO_TICKS(CONNECT_SETTLE_MS));
 
-    if (perform_handshake) {
-        ESP_LOGI(TAG, "Running Fuji pairing handshake");
+    ESP_LOGI(TAG, "Preparing Fuji connection");
+    ESP_LOGI(TAG, "Running Fuji pairing handshake");
 
-        if (!discover_service(s_conn_handle, &UUID_FUJI_PAIR_SVC.u, &pair_svc)) {
-            return false;
-        }
-        if (!discover_chars(s_conn_handle, pair_svc.start_handle, pair_svc.end_handle, &pair_chrs)) {
-            return false;
-        }
-
-        pair_chr = find_chr(&pair_chrs, &UUID_FUJI_PAIR_CHR.u);
-        iden_chr = find_chr(&pair_chrs, &UUID_FUJI_IDEN_CHR.u);
-        if (pair_chr == NULL || iden_chr == NULL) {
-            return false;
-        }
-
-        ESP_LOGI(TAG, "Pair chr handle=%u props=0x%02x", pair_chr->val_handle, pair_chr->properties);
-        ESP_LOGI(TAG, "Iden chr handle=%u props=0x%02x", iden_chr->val_handle, iden_chr->properties);
-
-        if (!write_chr_sync(s_conn_handle, pair_chr->val_handle, pair_chr->properties,
-                            pair->token, sizeof(pair->token))) {
-            return false;
-        }
-        if (!write_chr_sync(s_conn_handle, iden_chr->val_handle, iden_chr->properties,
-                            s_controller_name, strlen(s_controller_name))) {
-            return false;
-        }
+    if (!discover_service(s_conn_handle, &UUID_FUJI_PAIR_SVC.u, &pair_svc)) {
+        return false;
     }
+    if (!discover_chars(s_conn_handle, pair_svc.start_handle, pair_svc.end_handle, &pair_chrs)) {
+        return false;
+    }
+
+    pair_chr = find_chr(&pair_chrs, &UUID_FUJI_PAIR_CHR.u);
+    iden_chr = find_chr(&pair_chrs, &UUID_FUJI_IDEN_CHR.u);
+    if (pair_chr == NULL || iden_chr == NULL) {
+        return false;
+    }
+
+    ESP_LOGI(TAG, "Pair chr handle=%u props=0x%02x", pair_chr->val_handle, pair_chr->properties);
+    ESP_LOGI(TAG, "Iden chr handle=%u props=0x%02x", iden_chr->val_handle, iden_chr->properties);
+
+    if (!write_chr_sync(s_conn_handle, pair_chr->val_handle, pair_chr->properties,
+                        pair->token, sizeof(pair->token))) {
+        return false;
+    }
+    if (!write_chr_sync(s_conn_handle, iden_chr->val_handle, iden_chr->properties,
+                        s_controller_name, strlen(s_controller_name))) {
+        return false;
+    }
+
+    ESP_LOGI(TAG, "Pair/identify complete after %u ms", elapsed_ms_since(start_us));
 
     if (!discover_service(s_conn_handle, &UUID_FUJI_CONF_SVC.u, &conf_svc) ||
         !discover_chars(s_conn_handle, conf_svc.start_handle, conf_svc.end_handle, &conf_chrs)) {
@@ -1087,18 +1155,21 @@ static bool fuji_prepare_connection(const saved_pair_t *pair, bool perform_hands
         return false;
     }
 
-    if (!subscribe_required_chr(s_conn_handle, &conf_chrs, &UUID_FUJI_IND1_CHR.u,
-                                conf_svc.end_handle, true) ||
-        !subscribe_required_chr(s_conn_handle, &conf_chrs, &UUID_FUJI_IND2_CHR.u,
-                                conf_svc.end_handle, true) ||
-        !subscribe_required_chr(s_conn_handle, &conf_chrs, &UUID_FUJI_NOT1_CHR.u,
-                                conf_svc.end_handle, false) ||
-        !subscribe_required_chr(s_conn_handle, &conf_chrs, &UUID_FUJI_GEOTAG_UPDATE_CHR.u,
-                                conf_svc.end_handle, false) ||
-        !subscribe_required_chr(s_conn_handle, &conf_chrs, &UUID_FUJI_IND3_CHR.u,
-                                conf_svc.end_handle, true)) {
+    ind1_chr = find_chr(&conf_chrs, &UUID_FUJI_IND1_CHR.u);
+    ind2_chr = find_chr(&conf_chrs, &UUID_FUJI_IND2_CHR.u);
+    not1_chr = find_chr(&conf_chrs, &UUID_FUJI_NOT1_CHR.u);
+    geotag_update_chr = find_chr(&conf_chrs, &UUID_FUJI_GEOTAG_UPDATE_CHR.u);
+    ind3_chr = find_chr(&conf_chrs, &UUID_FUJI_IND3_CHR.u);
+
+    if (!subscribe_required_chr(s_conn_handle, &conf_chrs, &UUID_FUJI_IND1_CHR.u, true) ||
+        !subscribe_required_chr(s_conn_handle, &conf_chrs, &UUID_FUJI_IND2_CHR.u, true) ||
+        !subscribe_required_chr(s_conn_handle, &conf_chrs, &UUID_FUJI_NOT1_CHR.u, false) ||
+        !subscribe_required_chr(s_conn_handle, &conf_chrs, &UUID_FUJI_GEOTAG_UPDATE_CHR.u, false) ||
+        !subscribe_required_chr(s_conn_handle, &conf_chrs, &UUID_FUJI_IND3_CHR.u, true)) {
         return false;
     }
+
+    ESP_LOGI(TAG, "Config subscriptions complete after %u ms", elapsed_ms_since(start_us));
 
     if (!discover_service(s_conn_handle, &UUID_FUJI_SHUTTER_SVC.u, &shutter_svc)) {
         return false;
@@ -1115,39 +1186,46 @@ static bool fuji_prepare_connection(const saved_pair_t *pair, bool perform_hands
 
     s_shutter_handle = shutter_chr->val_handle;
     s_shutter_properties = shutter_chr->properties;
+
+    memset(&s_handle_cache, 0, sizeof(s_handle_cache));
+    s_handle_cache.magic = HANDLE_CACHE_MAGIC;
+    s_handle_cache.valid = 1;
+    s_handle_cache.addr_type = pair->addr_type;
+    memcpy(s_handle_cache.token, pair->token, sizeof(s_handle_cache.token));
+    memcpy(s_handle_cache.addr, pair->addr, sizeof(s_handle_cache.addr));
+    s_handle_cache.pair_handle = pair_chr->val_handle;
+    s_handle_cache.pair_properties = pair_chr->properties;
+    s_handle_cache.iden_handle = iden_chr->val_handle;
+    s_handle_cache.iden_properties = iden_chr->properties;
+    s_handle_cache.ind1_handle = ind1_chr->val_handle;
+    s_handle_cache.ind2_handle = ind2_chr->val_handle;
+    s_handle_cache.not1_handle = not1_chr->val_handle;
+    s_handle_cache.geotag_update_handle = geotag_update_chr->val_handle;
+    s_handle_cache.ind3_handle = ind3_chr->val_handle;
+    s_handle_cache.shutter_handle = s_shutter_handle;
+    s_handle_cache.shutter_properties = s_shutter_properties;
+    save_handle_cache(pair);
+
     ESP_LOGI(TAG, "Shutter handle=%u props=0x%02x", s_shutter_handle, s_shutter_properties);
+    ESP_LOGI(TAG, "Shutter ready after %u ms", elapsed_ms_since(start_us));
     return true;
 }
 
-static bool refresh_saved_pair_from_scan(saved_pair_t *pair) {
-    scan_result_t result;
-    char addr[24];
-
-    ESP_LOGI(TAG, "Refreshing saved Fuji advertisement data");
-    if (!pair_scan(REFRESH_SCAN_TIMEOUT_MS, &result)) {
-        ESP_LOGW(TAG, "Refresh scan did not find a Fujifilm advertisement");
-        return false;
-    }
-
-    pair->valid = 1;
-    pair->addr_type = result.addr.type;
-    memcpy(pair->addr, result.addr.val, sizeof(pair->addr));
-    memcpy(pair->token, result.token, sizeof(pair->token));
-    strncpy(pair->name, result.name, sizeof(pair->name) - 1);
-    pair->name[sizeof(pair->name) - 1] = '\0';
-    save_saved_pair(pair);
-
-    format_addr(&result.addr, addr, sizeof(addr));
-    ESP_LOGI(TAG, "Refreshed saved Fuji data: %s (%s)", pair->name, addr);
-    return true;
-}
-
-static bool fuji_trigger_attempt(const saved_pair_t *pair, bool perform_handshake) {
+static bool fuji_trigger(saved_pair_t *pair) {
+    int64_t start_us = esp_timer_get_time();
     bool ok;
 
     s_shutter_handle = 0;
     s_shutter_properties = 0;
-    ok = fuji_prepare_connection(pair, perform_handshake);
+    ESP_LOGI(TAG, "Starting capture");
+
+    ok = fuji_prepare_cached_connection(pair);
+    if (!ok) {
+        disconnect_if_needed();
+        ESP_LOGW(TAG, "Cached Fuji handles unavailable or failed, rediscovering");
+        ok = fuji_prepare_connection(pair);
+    }
+
     if (!ok) {
         disconnect_if_needed();
         return false;
@@ -1158,32 +1236,25 @@ static bool fuji_trigger_attempt(const saved_pair_t *pair, bool perform_handshak
          write_chr_sync(s_conn_handle, s_shutter_handle, s_shutter_properties,
                         FUJI_SHUTTER_PRESS, sizeof(FUJI_SHUTTER_PRESS));
     if (ok) {
+        ESP_LOGI(TAG, "Shutter press sent after %u ms", elapsed_ms_since(start_us));
         vTaskDelay(pdMS_TO_TICKS(SHUTTER_PRESS_MS));
         ok = write_chr_sync(s_conn_handle, s_shutter_handle, s_shutter_properties,
                             FUJI_SHUTTER_CMD, sizeof(FUJI_SHUTTER_CMD)) &&
              write_chr_sync(s_conn_handle, s_shutter_handle, s_shutter_properties,
                             FUJI_SHUTTER_RELEASE, sizeof(FUJI_SHUTTER_RELEASE));
+        if (ok) {
+            ESP_LOGI(TAG, "Shutter release sent after %u ms", elapsed_ms_since(start_us));
+        }
     }
 
     disconnect_if_needed();
+    ESP_LOGI(TAG, "Capture attempt finished after %u ms result=%d",
+             elapsed_ms_since(start_us), ok);
     return ok;
 }
 
-static bool fuji_trigger(saved_pair_t *pair) {
-    if (fuji_trigger_attempt(pair, true)) {
-        return true;
-    }
-
-    if (refresh_saved_pair_from_scan(pair) && fuji_trigger_attempt(pair, true)) {
-        return true;
-    }
-
-    ESP_LOGW(TAG, "Fuji trigger attempt failed after refresh, retrying full handshake");
-    vTaskDelay(pdMS_TO_TICKS(TRIGGER_RETRY_DELAY_MS));
-    return fuji_trigger_attempt(pair, true);
-}
-
 static bool fuji_pair_camera(saved_pair_t *pair) {
+    int64_t start_us = esp_timer_get_time();
     scan_result_t result;
     saved_pair_t candidate;
     char addr[24];
@@ -1205,7 +1276,7 @@ static bool fuji_pair_camera(saved_pair_t *pair) {
     format_addr(&result.addr, addr, sizeof(addr));
     ESP_LOGI(TAG, "Pairing with %s (%s)", candidate.name, addr);
 
-    if (!fuji_prepare_connection(&candidate, true)) {
+    if (!fuji_prepare_connection(&candidate)) {
         disconnect_if_needed();
         return false;
     }
@@ -1214,6 +1285,7 @@ static bool fuji_pair_camera(saved_pair_t *pair) {
     *pair = candidate;
     save_saved_pair(pair);
     ESP_LOGI(TAG, "Saved pairing for %s", pair->name);
+    ESP_LOGI(TAG, "Pairing flow finished after %u ms", elapsed_ms_since(start_us));
     return true;
 }
 
@@ -1280,6 +1352,7 @@ static void run_debug_idle_loop(saved_pair_t *pair) {
     ESP_LOGW(TAG, "DEBUG_NO_SLEEP enabled: staying awake for live button testing");
 
     while (true) {
+        int64_t button_start_us;
         request_t request;
         bool ok;
 
@@ -1288,13 +1361,17 @@ static void run_debug_idle_loop(saved_pair_t *pair) {
             continue;
         }
 
+        button_start_us = esp_timer_get_time();
+        ESP_LOGI(TAG, "Button press detected");
+
         if (!pair->valid) {
             ESP_LOGI(TAG, "Button press with no saved pair: entering pairing mode");
             while (switch_active()) {
                 vTaskDelay(pdMS_TO_TICKS(20));
             }
             ok = fuji_pair_camera(pair);
-            ESP_LOGI(TAG, "Pairing result=%d saved_pair=%d", ok, pair->valid);
+            ESP_LOGI(TAG, "Pairing result=%d saved_pair=%d total_button_to_result=%u ms",
+                     ok, pair->valid, elapsed_ms_since(button_start_us));
             continue;
         }
 
@@ -1308,8 +1385,7 @@ static void run_debug_idle_loop(saved_pair_t *pair) {
         }
 
         if (request == REQUEST_TRIGGER_DELAY) {
-            ESP_LOGI(TAG, "Debug delayed trigger: waiting 5 seconds awake");
-            vTaskDelay(pdMS_TO_TICKS(DELAY_TRIGGER_US / 1000ULL));
+            wait_for_delayed_trigger(button_start_us);
         }
 
         led_set(true);
@@ -1319,6 +1395,8 @@ static void run_debug_idle_loop(saved_pair_t *pair) {
         if (!ok) {
             ESP_LOGW(TAG, "Trigger sequence failed");
         }
+
+        ESP_LOGI(TAG, "Button to capture result took %u ms", elapsed_ms_since(button_start_us));
 
         vTaskDelay(pdMS_TO_TICKS(100));
     }
@@ -1342,6 +1420,7 @@ void app_main(void) {
     log_switch_state("boot");
 
     load_saved_pair(&pair);
+    load_handle_cache(&pair);
     boot_reason = detect_boot_reason();
     show_boot_signal(boot_reason);
     request = resolve_request(boot_reason, &pair);
@@ -1385,8 +1464,8 @@ void app_main(void) {
         sleep_until_gpio();
     }
 
-    if (request == REQUEST_TRIGGER_DELAY && boot_reason != BOOT_REASON_DELAY_TIMER) {
-        sleep_for_delayed_trigger();
+    if (request == REQUEST_TRIGGER_DELAY) {
+        wait_for_delayed_trigger(esp_timer_get_time());
     }
 
     led_set(true);
