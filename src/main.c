@@ -39,6 +39,8 @@ static const char *TAG = "fuji-trigger";
 #define NVS_NAMESPACE "fuji"
 #define NVS_KEY_CAMERA "camera"
 
+#define DEBUG_NO_SLEEP 1
+
 #define PAIRING_TIMEOUT_MS (60000)
 #define REFRESH_SCAN_TIMEOUT_MS (5000)
 #define CONNECT_TIMEOUT_MS (15000)
@@ -1263,6 +1265,54 @@ static bool init_ble_runtime(void) {
     return true;
 }
 
+static void run_debug_idle_loop(saved_pair_t *pair) {
+    ESP_LOGW(TAG, "DEBUG_NO_SLEEP enabled: staying awake for live button testing");
+
+    while (true) {
+        request_t request;
+        bool ok;
+
+        if (!switch_active()) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+
+        if (!pair->valid) {
+            ESP_LOGI(TAG, "Button press with no saved pair: entering pairing mode");
+            while (switch_active()) {
+                vTaskDelay(pdMS_TO_TICKS(20));
+            }
+            ok = fuji_pair_camera(pair);
+            ESP_LOGI(TAG, "Pairing result=%d saved_pair=%d", ok, pair->valid);
+            continue;
+        }
+
+        request = classify_paired_gpio_request();
+        ESP_LOGI(TAG, "Debug button request=%s", request_name(request));
+
+        if (request == REQUEST_CLEAR_PAIR) {
+            clear_saved_pair(pair);
+            ESP_LOGW(TAG, "Saved pairing cleared");
+            continue;
+        }
+
+        if (request == REQUEST_TRIGGER_DELAY) {
+            ESP_LOGI(TAG, "Debug delayed trigger: waiting 5 seconds awake");
+            vTaskDelay(pdMS_TO_TICKS(DELAY_TRIGGER_US / 1000ULL));
+        }
+
+        led_set(true);
+        ok = fuji_trigger(pair);
+        led_set(false);
+
+        if (!ok) {
+            ESP_LOGW(TAG, "Trigger sequence failed");
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+}
+
 void app_main(void) {
     saved_pair_t pair;
     boot_reason_t boot_reason;
@@ -1294,6 +1344,18 @@ void app_main(void) {
         clear_saved_pair(&pair);
         esp_restart();
     }
+
+#if DEBUG_NO_SLEEP
+    if (!init_ble_runtime()) {
+        ESP_LOGE(TAG, "BLE runtime init failed in debug no-sleep mode");
+        while (true) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    }
+
+    run_debug_idle_loop(&pair);
+    return;
+#endif
 
     if (request == REQUEST_NONE) {
         sleep_until_gpio();
