@@ -42,12 +42,14 @@ static const char *TAG = "fuji-trigger";
 #define HANDLE_CACHE_MAGIC 0x46554831U
 
 #define DEBUG_NO_SLEEP 1
+#define IDLE_SLEEP_TIMEOUT_MS (60000)
 
 #define PAIRING_TIMEOUT_MS (60000)
 #define REFRESH_SCAN_TIMEOUT_MS (5000)
 #define CONNECT_TIMEOUT_MS (15000)
 #define CONNECT_SETTLE_MS (50)
-#define SHUTTER_PRESS_MS (120)
+#define FOCUS_SETTLE_MS (200)
+#define SHUTTER_PRESS_MS (180)
 #define DELAY_SELECT_HOLD_US (1500ULL * 1000ULL)
 #define LONG_HOLD_CLEAR_US (30ULL * 1000ULL * 1000ULL)
 #define DELAY_TRIGGER_US (5ULL * 1000ULL * 1000ULL)
@@ -150,6 +152,7 @@ static uint8_t s_own_addr_type;
 static uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 static uint16_t s_shutter_handle;
 static uint8_t s_shutter_properties;
+static bool s_fuji_session_ready;
 
 static scan_result_t s_scan_result;
 static svc_result_t s_svc_result;
@@ -200,6 +203,7 @@ static const ble_uuid128_t UUID_FUJI_SHUTTER_CHR = BLE_UUID128_INIT(
 
 static const uint8_t FUJI_SHUTTER_CMD[2] = {0x01, 0x00};
 static const uint8_t FUJI_SHUTTER_PRESS[2] = {0x02, 0x00};
+static const uint8_t FUJI_SHUTTER_FOCUS[2] = {0x03, 0x00};
 static const uint8_t FUJI_SHUTTER_RELEASE[2] = {0x00, 0x00};
 
 static void host_task(void *param) {
@@ -634,7 +638,19 @@ static request_t classify_paired_gpio_request(void) {
                : REQUEST_TRIGGER_NOW;
 }
 
-static request_t resolve_request(boot_reason_t boot_reason, const saved_pair_t *pair) {
+static request_t resolve_request(boot_reason_t boot_reason,
+                                 const saved_pair_t *pair,
+                                 bool startup_switch_pressed) {
+    if (startup_switch_pressed) {
+        if (!pair->valid) {
+            return REQUEST_PAIR;
+        }
+        if (switch_active()) {
+            return classify_paired_gpio_request();
+        }
+        return REQUEST_TRIGGER_NOW;
+    }
+
     switch (boot_reason) {
         case BOOT_REASON_GPIO:
             if (!pair->valid) {
@@ -746,6 +762,9 @@ static int gap_event(struct ble_gap_event *event, void *arg) {
         case BLE_GAP_EVENT_DISCONNECT:
             ESP_LOGI(TAG, "Disconnected, reason=%d", event->disconnect.reason);
             s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+            s_fuji_session_ready = false;
+            s_shutter_handle = 0;
+            s_shutter_properties = 0;
             xEventGroupSetBits(s_events, EVT_DISCONNECTED);
             return 0;
 
@@ -1085,6 +1104,7 @@ static bool fuji_prepare_cached_connection(const saved_pair_t *pair) {
 
     s_shutter_handle = s_handle_cache.shutter_handle;
     s_shutter_properties = s_handle_cache.shutter_properties;
+    s_fuji_session_ready = true;
     ESP_LOGI(TAG, "Shutter handle=%u props=0x%02x", s_shutter_handle, s_shutter_properties);
     ESP_LOGI(TAG, "Shutter ready after %u ms", elapsed_ms_since(start_us));
     return true;
@@ -1205,36 +1225,33 @@ static bool fuji_prepare_connection(const saved_pair_t *pair) {
     s_handle_cache.shutter_handle = s_shutter_handle;
     s_handle_cache.shutter_properties = s_shutter_properties;
     save_handle_cache(pair);
+    s_fuji_session_ready = true;
 
     ESP_LOGI(TAG, "Shutter handle=%u props=0x%02x", s_shutter_handle, s_shutter_properties);
     ESP_LOGI(TAG, "Shutter ready after %u ms", elapsed_ms_since(start_us));
     return true;
 }
 
-static bool fuji_trigger(saved_pair_t *pair) {
-    int64_t start_us = esp_timer_get_time();
+static bool fuji_fire_shutter(int64_t start_us) {
     bool ok;
 
-    s_shutter_handle = 0;
-    s_shutter_properties = 0;
-    ESP_LOGI(TAG, "Starting capture");
-
-    ok = fuji_prepare_cached_connection(pair);
-    if (!ok) {
-        disconnect_if_needed();
-        ESP_LOGW(TAG, "Cached Fuji handles unavailable or failed, rediscovering");
-        ok = fuji_prepare_connection(pair);
-    }
-
-    if (!ok) {
-        disconnect_if_needed();
+    if (!s_fuji_session_ready || s_conn_handle == BLE_HS_CONN_HANDLE_NONE ||
+        s_shutter_handle == 0) {
         return false;
     }
 
     ok = write_chr_sync(s_conn_handle, s_shutter_handle, s_shutter_properties,
                         FUJI_SHUTTER_CMD, sizeof(FUJI_SHUTTER_CMD)) &&
          write_chr_sync(s_conn_handle, s_shutter_handle, s_shutter_properties,
-                        FUJI_SHUTTER_PRESS, sizeof(FUJI_SHUTTER_PRESS));
+                        FUJI_SHUTTER_FOCUS, sizeof(FUJI_SHUTTER_FOCUS));
+    if (ok) {
+        ESP_LOGI(TAG, "Focus press sent after %u ms", elapsed_ms_since(start_us));
+        vTaskDelay(pdMS_TO_TICKS(FOCUS_SETTLE_MS));
+        ok = write_chr_sync(s_conn_handle, s_shutter_handle, s_shutter_properties,
+                            FUJI_SHUTTER_CMD, sizeof(FUJI_SHUTTER_CMD)) &&
+             write_chr_sync(s_conn_handle, s_shutter_handle, s_shutter_properties,
+                            FUJI_SHUTTER_PRESS, sizeof(FUJI_SHUTTER_PRESS));
+    }
     if (ok) {
         ESP_LOGI(TAG, "Shutter press sent after %u ms", elapsed_ms_since(start_us));
         vTaskDelay(pdMS_TO_TICKS(SHUTTER_PRESS_MS));
@@ -1247,7 +1264,39 @@ static bool fuji_trigger(saved_pair_t *pair) {
         }
     }
 
-    disconnect_if_needed();
+    return ok;
+}
+
+static bool fuji_trigger(saved_pair_t *pair, bool keep_connected) {
+    int64_t start_us = esp_timer_get_time();
+    bool ok;
+
+    ESP_LOGI(TAG, "Starting capture");
+
+    if (!s_fuji_session_ready || s_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+        s_shutter_handle = 0;
+        s_shutter_properties = 0;
+        ok = fuji_prepare_cached_connection(pair);
+        if (!ok) {
+            disconnect_if_needed();
+            ESP_LOGW(TAG, "Cached Fuji handles unavailable or failed, rediscovering");
+            ok = fuji_prepare_connection(pair);
+        }
+        if (!ok) {
+            disconnect_if_needed();
+            ESP_LOGI(TAG, "Capture attempt finished after %u ms result=0",
+                     elapsed_ms_since(start_us));
+            return false;
+        }
+    } else {
+        ESP_LOGI(TAG, "Reusing active Fuji session");
+    }
+
+    ok = fuji_fire_shutter(start_us);
+    if (!keep_connected || !ok) {
+        disconnect_if_needed();
+    }
+
     ESP_LOGI(TAG, "Capture attempt finished after %u ms result=%d",
              elapsed_ms_since(start_us), ok);
     return ok;
@@ -1349,7 +1398,9 @@ static bool init_ble_runtime(void) {
 }
 
 static void run_debug_idle_loop(saved_pair_t *pair) {
-    ESP_LOGW(TAG, "DEBUG_NO_SLEEP enabled: staying awake for live button testing");
+    int64_t last_activity_us = esp_timer_get_time();
+
+    ESP_LOGW(TAG, "Debug awake mode enabled: keeping session alive before idle sleep");
 
     while (true) {
         int64_t button_start_us;
@@ -1357,6 +1408,12 @@ static void run_debug_idle_loop(saved_pair_t *pair) {
         bool ok;
 
         if (!switch_active()) {
+            if ((esp_timer_get_time() - last_activity_us) >=
+                ((int64_t)IDLE_SLEEP_TIMEOUT_MS * 1000LL)) {
+                ESP_LOGI(TAG, "Idle timeout reached, entering deep sleep");
+                disconnect_if_needed();
+                sleep_until_gpio();
+            }
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
         }
@@ -1370,6 +1427,7 @@ static void run_debug_idle_loop(saved_pair_t *pair) {
                 vTaskDelay(pdMS_TO_TICKS(20));
             }
             ok = fuji_pair_camera(pair);
+            last_activity_us = esp_timer_get_time();
             ESP_LOGI(TAG, "Pairing result=%d saved_pair=%d total_button_to_result=%u ms",
                      ok, pair->valid, elapsed_ms_since(button_start_us));
             continue;
@@ -1379,6 +1437,7 @@ static void run_debug_idle_loop(saved_pair_t *pair) {
         ESP_LOGI(TAG, "Debug button request=%s", request_name(request));
 
         if (request == REQUEST_CLEAR_PAIR) {
+            disconnect_if_needed();
             clear_saved_pair(pair);
             ESP_LOGW(TAG, "Saved pairing cleared");
             continue;
@@ -1389,8 +1448,9 @@ static void run_debug_idle_loop(saved_pair_t *pair) {
         }
 
         led_set(true);
-        ok = fuji_trigger(pair);
+        ok = fuji_trigger(pair, true);
         led_set(false);
+        last_activity_us = esp_timer_get_time();
 
         if (!ok) {
             ESP_LOGW(TAG, "Trigger sequence failed");
@@ -1402,20 +1462,92 @@ static void run_debug_idle_loop(saved_pair_t *pair) {
     }
 }
 
+static void run_debug_idle_loop_with_startup_press(saved_pair_t *pair, bool startup_switch_pressed) {
+    if (!startup_switch_pressed) {
+        run_debug_idle_loop(pair);
+        return;
+    }
+
+    ESP_LOGI(TAG, "Startup switch press latched before BLE init");
+
+    if (!pair->valid) {
+        bool ok;
+        int64_t start_us = esp_timer_get_time();
+
+        ESP_LOGI(TAG, "Startup press with no saved pair: entering pairing mode");
+        ok = fuji_pair_camera(pair);
+        ESP_LOGI(TAG, "Pairing result=%d saved_pair=%d total_button_to_result=%u ms",
+                 ok, pair->valid, elapsed_ms_since(start_us));
+        run_debug_idle_loop(pair);
+        return;
+    }
+
+    if (switch_active()) {
+        request_t request = classify_paired_gpio_request();
+        bool ok;
+        int64_t start_us = esp_timer_get_time();
+
+        ESP_LOGI(TAG, "Startup button request=%s", request_name(request));
+        if (request == REQUEST_CLEAR_PAIR) {
+            disconnect_if_needed();
+            clear_saved_pair(pair);
+            ESP_LOGW(TAG, "Saved pairing cleared");
+            run_debug_idle_loop(pair);
+            return;
+        }
+
+        if (request == REQUEST_TRIGGER_DELAY) {
+            wait_for_delayed_trigger(start_us);
+        }
+
+        led_set(true);
+        ok = fuji_trigger(pair, true);
+        led_set(false);
+
+        if (!ok) {
+            ESP_LOGW(TAG, "Trigger sequence failed");
+        }
+
+        ESP_LOGI(TAG, "Button to capture result took %u ms", elapsed_ms_since(start_us));
+        run_debug_idle_loop(pair);
+        return;
+    }
+
+    // If the wake press was released during boot, still honor it as a short press.
+    {
+        bool ok;
+        int64_t start_us = esp_timer_get_time();
+
+        ESP_LOGI(TAG, "Startup wake press released during boot, treating as trigger-now");
+        led_set(true);
+        ok = fuji_trigger(pair, true);
+        led_set(false);
+
+        if (!ok) {
+            ESP_LOGW(TAG, "Trigger sequence failed");
+        }
+
+        ESP_LOGI(TAG, "Button to capture result took %u ms", elapsed_ms_since(start_us));
+        run_debug_idle_loop(pair);
+    }
+}
+
 void app_main(void) {
     saved_pair_t pair;
     boot_reason_t boot_reason;
     request_t request;
     bool ok;
+    bool startup_switch_pressed;
 
     if (s_rtc_magic != 0x46554a49U) {
         s_rtc_magic = 0x46554a49U;
         s_rtc_action = ACTION_NONE;
     }
 
+    init_switch_gpio();
+    startup_switch_pressed = switch_active();
     init_nvs();
     init_led();
-    init_switch_gpio();
     build_controller_name();
     log_switch_state("boot");
 
@@ -1423,10 +1555,11 @@ void app_main(void) {
     load_handle_cache(&pair);
     boot_reason = detect_boot_reason();
     show_boot_signal(boot_reason);
-    request = resolve_request(boot_reason, &pair);
+    request = resolve_request(boot_reason, &pair, startup_switch_pressed);
 
-    ESP_LOGI(TAG, "Boot reason=%s saved_pair=%d request=%s",
-             boot_reason_name(boot_reason), pair.valid, request_name(request));
+    ESP_LOGI(TAG, "Boot reason=%s startup_switch=%d saved_pair=%d request=%s",
+             boot_reason_name(boot_reason), startup_switch_pressed,
+             pair.valid, request_name(request));
 
     if (request == REQUEST_CLEAR_PAIR) {
         ESP_LOGW(TAG, "Clearing saved pairing on long hold");
@@ -1443,7 +1576,7 @@ void app_main(void) {
         }
     }
 
-    run_debug_idle_loop(&pair);
+    run_debug_idle_loop_with_startup_press(&pair, startup_switch_pressed);
     return;
 #endif
 
@@ -1469,7 +1602,7 @@ void app_main(void) {
     }
 
     led_set(true);
-    ok = fuji_trigger(&pair);
+    ok = fuji_trigger(&pair, false);
     led_set(false);
 
     if (!ok) {
