@@ -906,15 +906,23 @@ static bool subscribe_chr(uint16_t conn_handle,
                           uint16_t svc_end,
                           bool indication) {
     uint16_t cccd_handle;
+    uint16_t fallback_cccd_handle;
     uint16_t range_end;
     uint8_t value[2] = {indication ? 0x02 : 0x01, 0x00};
 
     range_end = chr_end_handle(list, chr, svc_end);
+    fallback_cccd_handle = chr->val_handle + 1;
     if (!discover_cccd(conn_handle, chr->val_handle + 1, range_end, &cccd_handle)) {
-        ESP_LOGW(TAG, "Missing CCCD for characteristic handle=%u", chr->val_handle);
-        return false;
+        ESP_LOGW(TAG, "Missing CCCD for characteristic handle=%u, trying direct handle=%u",
+                 chr->val_handle, fallback_cccd_handle);
+        if (fallback_cccd_handle > range_end) {
+            return false;
+        }
+        cccd_handle = fallback_cccd_handle;
     }
 
+    ESP_LOGI(TAG, "Subscribe value handle=%u cccd=%u mode=%s",
+             chr->val_handle, cccd_handle, indication ? "indication" : "notification");
     return write_flat_sync(conn_handle, cccd_handle, value, sizeof(value));
 }
 
@@ -1177,6 +1185,7 @@ static bool fuji_trigger(saved_pair_t *pair) {
 
 static bool fuji_pair_camera(saved_pair_t *pair) {
     scan_result_t result;
+    saved_pair_t candidate;
     char addr[24];
 
     ESP_LOGI(TAG, "Entering pairing mode");
@@ -1185,22 +1194,24 @@ static bool fuji_pair_camera(saved_pair_t *pair) {
         return false;
     }
 
-    memset(pair, 0, sizeof(*pair));
-    pair->valid = 1;
-    pair->addr_type = result.addr.type;
-    memcpy(pair->addr, result.addr.val, sizeof(pair->addr));
-    memcpy(pair->token, result.token, sizeof(pair->token));
-    strncpy(pair->name, result.name, sizeof(pair->name) - 1);
+    memset(&candidate, 0, sizeof(candidate));
+    candidate.valid = 1;
+    candidate.addr_type = result.addr.type;
+    memcpy(candidate.addr, result.addr.val, sizeof(candidate.addr));
+    memcpy(candidate.token, result.token, sizeof(candidate.token));
+    strncpy(candidate.name, result.name, sizeof(candidate.name) - 1);
+    candidate.name[sizeof(candidate.name) - 1] = '\0';
 
     format_addr(&result.addr, addr, sizeof(addr));
-    ESP_LOGI(TAG, "Pairing with %s (%s)", pair->name, addr);
+    ESP_LOGI(TAG, "Pairing with %s (%s)", candidate.name, addr);
 
-    if (!fuji_prepare_connection(pair, true)) {
+    if (!fuji_prepare_connection(&candidate, true)) {
         disconnect_if_needed();
         return false;
     }
 
     disconnect_if_needed();
+    *pair = candidate;
     save_saved_pair(pair);
     ESP_LOGI(TAG, "Saved pairing for %s", pair->name);
     return true;
