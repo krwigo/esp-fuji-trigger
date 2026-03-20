@@ -670,9 +670,23 @@ static request_t resolve_request(boot_reason_t boot_reason,
 }
 
 static void wait_for_delayed_trigger(int64_t start_us) {
+    int64_t deadline_us = start_us + DELAY_TRIGGER_US;
+
     ESP_LOGI(TAG, "Delayed capture selected: waiting %u ms before capture",
              (unsigned)(DELAY_TRIGGER_US / 1000ULL));
-    vTaskDelay(pdMS_TO_TICKS(DELAY_TRIGGER_US / 1000ULL));
+
+    while (true) {
+        int64_t now_us = esp_timer_get_time();
+
+        if (now_us >= deadline_us) {
+            break;
+        }
+
+        led_set(delayed_hold_led_state(now_us - start_us));
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+
+    led_set(false);
     ESP_LOGI(TAG, "Delayed capture wait complete after %u ms",
              elapsed_ms_since(start_us));
 }
